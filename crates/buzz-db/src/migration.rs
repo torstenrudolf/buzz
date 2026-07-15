@@ -549,7 +549,7 @@ mod tests {
         let mut migrations: Vec<_> = MIGRATOR.iter().collect();
         migrations.sort_by_key(|migration| migration.version);
 
-        assert_eq!(migrations.len(), 19);
+        assert_eq!(migrations.len(), 20);
         assert_eq!(migrations[0].version, 1);
         assert_eq!(&*migrations[0].description, "initial schema");
         assert!(migrations[0]
@@ -812,6 +812,23 @@ mod tests {
             .sql
             .as_str()
             .contains("purge_soft_deleted_buzz_mesh_status"));
+
+        // Per-user storage attribution needs a non-transactional CONCURRENTLY
+        // index build on audit_log; it must not lock out concurrent writers
+        // during migration on a populated relay.
+        assert_eq!(migrations[19].version, 20);
+        assert!(
+            migrations[19].no_tx,
+            "migration 20 builds an index CONCURRENTLY and must run outside a transaction"
+        );
+        assert!(migrations[19]
+            .sql
+            .as_str()
+            .contains("CREATE INDEX CONCURRENTLY idx_audit_log_media_uploads"));
+        assert!(!migrations[0]
+            .sql
+            .as_str()
+            .contains("idx_audit_log_media_uploads"));
     }
 
     #[test]
@@ -1054,7 +1071,7 @@ mod tests {
         run_migrations(&pool)
             .await
             .expect("retry succeeds after operator repair");
-        assert_eq!(applied_versions(&pool).await.last().copied(), Some(19));
+        assert_eq!(applied_versions(&pool).await.last().copied(), Some(20));
     }
 
     #[tokio::test]
