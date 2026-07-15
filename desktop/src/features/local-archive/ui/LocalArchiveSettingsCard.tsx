@@ -25,6 +25,7 @@ import {
   SettingsOptionRow,
 } from "@/features/settings/ui/SettingsOptionGroup";
 import { SettingsSectionHeader } from "@/features/settings/ui/SettingsSectionHeader";
+import { observerArchiveDefaultEnabled } from "@/shared/api/tauriArchive";
 import { setExplicitObserverArchiveChoice } from "../observerArchivePreference";
 import { setExplicitAgentMetricArchiveChoice } from "../agentMetricArchivePreference";
 
@@ -66,12 +67,14 @@ function kindSummary(kinds: number[]): string {
 
 type ObserverSectionProps = {
   enabled: boolean;
+  policyLocked: boolean;
   toggling: boolean;
   onToggle: (checked: boolean) => void;
 };
 
 function ObserverArchiveSection({
   enabled,
+  policyLocked,
   toggling,
   onToggle,
 }: ObserverSectionProps) {
@@ -90,15 +93,15 @@ function ObserverArchiveSection({
               Archive my agents' observer frames
             </label>
             <p className="text-sm font-normal text-muted-foreground">
-              Saves kind {KIND_AGENT_OBSERVER_FRAME} observer frames addressed
-              to your pubkey. These are ephemeral — not stored by the relay — so
-              local archiving is the only way to retain them.
+              {policyLocked
+                ? `Always on for internal builds. Kind ${KIND_AGENT_OBSERVER_FRAME} observer frames are ephemeral — not stored by the relay — so local archiving is the only way to retain them.`
+                : `Saves kind ${KIND_AGENT_OBSERVER_FRAME} observer frames addressed to your pubkey. These are ephemeral — not stored by the relay — so local archiving is the only way to retain them.`}
             </p>
           </div>
           <Switch
-            checked={enabled}
+            checked={enabled || policyLocked}
             data-testid="local-archive-observer-toggle"
-            disabled={toggling}
+            disabled={toggling || policyLocked}
             id="local-archive-observer-toggle"
             onCheckedChange={onToggle}
           />
@@ -389,6 +392,13 @@ export function LocalArchiveSettingsCard() {
   const [isAddingOpen, setIsAddingOpen] = React.useState(false);
   const [observerToggling, setObserverToggling] = React.useState(false);
   const [metricToggling, setMetricToggling] = React.useState(false);
+  const [observerPolicyLocked, setObserverPolicyLocked] = React.useState(false);
+
+  React.useEffect(() => {
+    observerArchiveDefaultEnabled()
+      .then((on) => setObserverPolicyLocked(on))
+      .catch(() => {});
+  }, []);
 
   const pubkey = identityQuery.data?.pubkey ?? "";
 
@@ -525,6 +535,7 @@ export function LocalArchiveSettingsCard() {
         <ObserverArchiveSection
           enabled={observerEnabled}
           onToggle={(checked) => void handleObserverToggle(checked)}
+          policyLocked={observerPolicyLocked}
           toggling={observerToggling}
         />
 

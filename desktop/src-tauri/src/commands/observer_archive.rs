@@ -28,14 +28,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_observer_archive_default_enabled_returns_bool() {
-        // The command must return a plain bool without panicking.
-        // Whether it's true or false depends on the build environment;
-        // what we assert here is just that the return type is correct and
-        // the function is callable.
+    fn test_observer_archive_default_enabled_matches_compiled_flag() {
         let result = observer_archive_default_enabled();
-        // In a standard OSS/test build (no BUZZ_DESKTOP_BUILD_OBSERVER_ARCHIVE_DEFAULT
-        // baked in), this should be false.
-        assert!(!result, "expected false in OSS/test build");
+        let baked = option_env!("BUZZ_DESKTOP_BUILD_OBSERVER_ARCHIVE_DEFAULT").is_some();
+        let dev_nest = crate::managed_agents::nest_is_dev();
+        assert_eq!(
+            result,
+            baked || dev_nest,
+            "observer_archive_default_enabled must reflect the compiled flag or dev nest"
+        );
     }
 }
