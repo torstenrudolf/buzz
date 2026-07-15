@@ -223,7 +223,7 @@ impl MeshAudioRouter {
             return verdict;
         }
 
-        let Some(room) = self.rooms.get(session_id) else {
+        let Some(room) = self.rooms.get_unambiguous(session_id) else {
             // No local room for this session: nothing to deliver to. Not an
             // error — membership can race a datagram in flight.
             return verdict;

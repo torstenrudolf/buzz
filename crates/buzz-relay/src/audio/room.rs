@@ -8,6 +8,7 @@
 //! Frames are opaque Opus bytes — the relay never decodes audio.
 //! `try_send` is used throughout: real-time audio tolerates drops, never queues.
 
+use buzz_core::CommunityId;
 use bytes::Bytes;
 use dashmap::DashMap;
 use std::sync::Arc;
@@ -158,6 +159,8 @@ impl AdmissionGuard {
 
 /// A single audio room for one channel.
 pub struct Room {
+    /// Community this room belongs to.
+    pub community_id: CommunityId,
     /// Channel UUID this room belongs to.
     pub channel_id: Uuid,
     /// Connected peers keyed by peer UUID.
@@ -171,9 +174,10 @@ pub struct Room {
 
 impl Room {
     /// Create an empty room for the given channel.
-    pub fn new(channel_id: Uuid) -> Self {
+    pub fn new(community_id: CommunityId, channel_id: Uuid) -> Self {
         let (roster_tx, _) = broadcast::channel(64);
         Self {
+            community_id,
             channel_id,
             peers: DashMap::new(),
             guard: std::sync::Mutex::new(AdmissionGuard::new()),
@@ -485,9 +489,25 @@ impl Room {
     }
 }
 
-/// Global registry of active audio rooms.
+/// Tenant-scoped identity for one active audio room.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct AudioRoomKey {
+    community_id: CommunityId,
+    channel_id: Uuid,
+}
+
+impl AudioRoomKey {
+    fn new(community_id: CommunityId, channel_id: Uuid) -> Self {
+        Self {
+            community_id,
+            channel_id,
+        }
+    }
+}
+
+/// Global registry of active audio rooms, keyed by community and channel.
 pub struct AudioRoomManager {
-    rooms: DashMap<Uuid, Arc<Room>>,
+    rooms: DashMap<AudioRoomKey, Arc<Room>>,
 }
 
 impl AudioRoomManager {
@@ -499,10 +519,11 @@ impl AudioRoomManager {
     }
 
     /// Get an existing room or create a new one.
-    pub fn get_or_create(&self, channel_id: Uuid) -> Arc<Room> {
+    pub fn get_or_create(&self, community_id: CommunityId, channel_id: Uuid) -> Arc<Room> {
+        let key = AudioRoomKey::new(community_id, channel_id);
         self.rooms
-            .entry(channel_id)
-            .or_insert_with(|| Arc::new(Room::new(channel_id)))
+            .entry(key)
+            .or_insert_with(|| Arc::new(Room::new(community_id, channel_id)))
             .clone()
     }
 
@@ -510,14 +531,37 @@ impl AudioRoomManager {
     /// pod hosts no room for the channel — the cross-pod media path uses this
     /// so an inbound datagram for a session we don't participate in is dropped,
     /// never materializing an empty room.
-    pub fn get(&self, channel_id: Uuid) -> Option<Arc<Room>> {
-        self.rooms.get(&channel_id).map(|r| r.clone())
+    pub fn get(&self, community_id: CommunityId, channel_id: Uuid) -> Option<Arc<Room>> {
+        self.rooms
+            .get(&AudioRoomKey::new(community_id, channel_id))
+            .map(|room| Arc::clone(room.value()))
+    }
+
+    /// Look up a channel UUID only when it identifies exactly one active room.
+    ///
+    /// Legacy mesh datagrams do not carry community identity. Failing closed
+    /// when the same UUID is active for multiple local communities avoids an
+    /// arbitrary choice; callers must still treat the missing wire identity as
+    /// a separate trust-boundary limitation.
+    pub fn get_unambiguous(&self, channel_id: Uuid) -> Option<Arc<Room>> {
+        let mut matches = self
+            .rooms
+            .iter()
+            .filter(|entry| entry.key().channel_id == channel_id)
+            .map(|entry| Arc::clone(entry.value()));
+        let room = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        Some(room)
     }
 
     /// Remove the room if it has no peers. Returns `true` if the room was removed.
-    pub fn cleanup_if_empty(&self, channel_id: Uuid) -> bool {
+    pub fn cleanup_if_empty(&self, community_id: CommunityId, channel_id: Uuid) -> bool {
         self.rooms
-            .remove_if(&channel_id, |_, room| room.is_empty())
+            .remove_if(&AudioRoomKey::new(community_id, channel_id), |_, room| {
+                room.is_empty()
+            })
             .is_some()
     }
 }
@@ -533,7 +577,7 @@ mod tests {
     use super::*;
 
     fn fresh_room() -> Room {
-        Room::new(Uuid::new_v4())
+        Room::new(CommunityId::from_uuid(Uuid::new_v4()), Uuid::new_v4())
     }
 
     #[test]
@@ -644,9 +688,10 @@ mod tests {
     #[test]
     fn manager_cleanup_resets_version_pin() {
         let manager = AudioRoomManager::new();
+        let community_id = CommunityId::from_uuid(Uuid::new_v4());
         let channel_id = Uuid::new_v4();
 
-        let room1 = manager.get_or_create(channel_id);
+        let room1 = manager.get_or_create(community_id, channel_id);
         let (peer_id, _, _, _) = room1
             .add_peer("alice".to_string(), 2)
             .expect("first peer admits");
@@ -655,14 +700,39 @@ mod tests {
             .remove_peer_and_check_ended(peer_id)
             .expect("peer existed");
         assert!(ended, "single-peer room should end on its last departure");
-        assert!(manager.cleanup_if_empty(channel_id));
+        assert!(manager.cleanup_if_empty(community_id, channel_id));
 
         // Next joiner with a different version on the same channel id gets a
         // brand-new room (no v=2 pin carried over from the prior generation).
-        let room2 = manager.get_or_create(channel_id);
+        let room2 = manager.get_or_create(community_id, channel_id);
         let _ = room2
             .add_peer("bob".to_string(), 1)
             .expect("fresh room must accept any version");
+    }
+
+    #[test]
+    fn manager_isolates_identical_channel_ids_between_communities() {
+        let manager = AudioRoomManager::new();
+        let channel_id = Uuid::new_v4();
+        let community_a = CommunityId::from_uuid(Uuid::new_v4());
+        let community_b = CommunityId::from_uuid(Uuid::new_v4());
+
+        let room_a = manager.get_or_create(community_a, channel_id);
+        let room_b = manager.get_or_create(community_b, channel_id);
+
+        assert!(!Arc::ptr_eq(&room_a, &room_b));
+        assert_eq!(room_a.community_id, community_a);
+        assert_eq!(room_b.community_id, community_b);
+        assert!(manager.get_unambiguous(channel_id).is_none());
+
+        assert!(manager.cleanup_if_empty(community_a, channel_id));
+        assert!(manager.get(community_a, channel_id).is_none());
+        assert!(Arc::ptr_eq(
+            &manager
+                .get(community_b, channel_id)
+                .expect("community B room must survive community A cleanup"),
+            &room_b,
+        ));
     }
 
     /// Peer-index reuse: after a peer leaves, their index is released; a new
